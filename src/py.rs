@@ -187,6 +187,32 @@ pub fn prefix_chars(s: &str, n: usize) -> &str {
     }
 }
 
+fn escape_controls_where(s: &str, escape: impl Fn(char) -> bool) -> String {
+    if !s.chars().any(&escape) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if escape(c) {
+            let _ = write!(out, "\\x{:02x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Escape C0/C1 control characters (including DEL) for safe terminal output.
+/// Ordinary printable characters are returned unchanged.
+pub fn escape_controls(s: &str) -> String {
+    escape_controls_where(s, char::is_control)
+}
+
+/// Escape terminal control characters while keeping CSV tab/newline whitespace intact.
+pub fn escape_csv_controls(s: &str) -> String {
+    escape_controls_where(s, |c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+}
+
 /// `repr(s)` for a `str`.
 pub fn repr_str(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
@@ -738,6 +764,20 @@ mod tests {
         assert_eq!(
             decoder.decode(b"", true).unwrap_err().to_string(),
             "'utf-8' codec can't decode bytes in position 0-1: unexpected end of data"
+        );
+    }
+
+    #[test]
+    fn escape_controls_escapes_c0_del_and_c1_only() {
+        assert_eq!(escape_controls("PnL FY2026-27"), "PnL FY2026-27");
+        assert_eq!(escape_controls("Café — O'Brien"), "Café — O'Brien");
+        assert_eq!(
+            escape_controls("a\u{001b}[31m\t\r\n\u{007f}\u{0080}\u{009b}\u{009f}b"),
+            r"a\x1b[31m\x09\x0d\x0a\x7f\x80\x9b\x9fb"
+        );
+        assert_eq!(
+            escape_csv_controls("a\u{001b}\t\r\n\u{007f}\u{009b}b"),
+            "a\\x1b\t\r\n\\x7f\\x9bb"
         );
     }
 }

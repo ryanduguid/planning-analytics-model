@@ -4,6 +4,11 @@
 
 Ryan Duguid’s contributions are now available under Apache-2.0 with NOTICE attribution. Earlier releases retain their original terms.
 
+Links in a model or data directory are checked before they are resolved, and a
+network path is refused with an error. Copy a model held on a network share to a
+local directory first. Printed output shows control characters in names as
+`\x1b` style escapes.
+
 ## 1.0.0
 
 The engine is now a Rust command line. It replaces the Python package

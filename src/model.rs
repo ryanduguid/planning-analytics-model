@@ -17,7 +17,7 @@ use crate::decimal::Decimal;
 use crate::error::{Error, Result, Uncaught};
 use crate::py::{self, OsStyle, SigDecoder};
 use crate::pyjson::{self, Json};
-use crate::pypath::PyPath;
+use crate::pypath::{self, PyPath};
 use crate::rules::{RuleSet, parse_rules};
 
 pub const CONSOLIDATED: &str = "Consolidated";
@@ -351,15 +351,28 @@ fn resolve_link(base: &PyPath, link: &Json, root: &PyPath) -> Result<PyPath> {
     let Json::Str(link) = link else {
         return Err(Error::model(format!("{base}: link must be a string")));
     };
-    let candidate = base.parent().join(link).resolve()?;
-    let boundary = root.resolve()?;
-    if !candidate.is_relative_to(&boundary) {
-        return Err(Error::model(format!(
+    let refused = || {
+        Error::model(format!(
             "{base}: link {} resolves outside the model root",
             py::repr_str(link)
-        )));
+        ))
+    };
+    if pypath::is_rooted_or_drive(link) || pypath::has_unc_link(root) {
+        return Err(refused());
     }
-    Ok(candidate)
+    let boundary = root.resolve()?;
+    let joined = base.parent().join(link);
+    let fence = if joined.is_relative_to(root) {
+        root
+    } else if joined.is_relative_to(&boundary) {
+        &boundary
+    } else {
+        return Err(refused());
+    };
+    if pypath::has_unsafe_link(&joined, fence) {
+        return Err(refused());
+    }
+    joined.resolve().map_err(Error::from)
 }
 
 fn check_name(payload: &[(String, Json)], path: &PyPath, what: &str) -> Result<String> {
@@ -862,5 +875,75 @@ mod tests {
         .unwrap();
         let model = load_model(&PyPath::new(&root.to_string_lossy())).unwrap();
         assert_eq!(model.name, Json::Str("planning".into()));
+    }
+
+    #[test]
+    fn resolve_link_refuses_rooted_unc_and_drive_paths_before_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PyPath::new(&dir.path().to_string_lossy());
+        let base = root.join("tm1project.json");
+        for bad in [
+            r"\\server\share\x.json",
+            "//server/share/x.json",
+            r"\x.json",
+            "/x.json",
+            r"C:\x.json",
+            "c:x.json",
+        ] {
+            let err = resolve_link(&base, &Json::Str(bad.into()), &root).unwrap_err();
+            assert!(
+                err.message().contains("resolves outside the model root"),
+                "{bad}: {err:?}"
+            );
+        }
+
+        let other_err = resolve_link(
+            &PyPath::new("unrelated/tm1project.json"),
+            &Json::Str("x.json".into()),
+            &root,
+        )
+        .unwrap_err();
+        assert!(
+            other_err
+                .message()
+                .contains("resolves outside the model root"),
+            "{other_err:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_link_refuses_a_symlink_to_a_network_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PyPath::new(&dir.path().to_string_lossy());
+        let base = root.join("tm1project.json");
+        let link_path = dir.path().join("unc.json");
+        let sym_root = dir.path().join("sym_root");
+        let real_root = dir.path().join("real_root");
+        std::fs::create_dir(&real_root).unwrap();
+        let real_unc = real_root.join("unc.json");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(r"\\server\share\x.json", &link_path).is_ok()
+            && std::os::unix::fs::symlink(&real_root, &sym_root).is_ok()
+            && std::os::unix::fs::symlink(r"\\server\share\x.json", &real_unc).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(r"\\server\share\x.json", &link_path).is_ok()
+            && std::os::windows::fs::symlink_dir(&real_root, &sym_root).is_ok()
+            && std::os::windows::fs::symlink_file(r"\\server\share\x.json", &real_unc).is_ok();
+        assert!(made);
+        let err = resolve_link(&base, &Json::Str("unc.json".into()), &root).unwrap_err();
+        assert!(
+            err.message().contains("resolves outside the model root"),
+            "{err:?}"
+        );
+        // A resolved file base paired with an unresolved symlinked root must
+        // still be fenced against the canonical boundary.
+        let resolved_base = PyPath::new(&real_root.join("tm1project.json").to_string_lossy());
+        let sym_root_pp = PyPath::new(&sym_root.to_string_lossy());
+        let err =
+            resolve_link(&resolved_base, &Json::Str("unc.json".into()), &sym_root_pp).unwrap_err();
+        assert!(
+            err.message().contains("resolves outside the model root"),
+            "{err:?}"
+        );
     }
 }

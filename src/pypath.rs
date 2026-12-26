@@ -333,6 +333,93 @@ pub fn sort_key(path: &PyPath) -> Vec<String> {
     path.parts_normcase()
 }
 
+const MAX_LINK_HOPS: usize = 40;
+
+fn is_unc(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && matches!(bytes[..2], [b'\\', b'\\'] | [b'/', b'/']))
+        && !(path.starts_with("\\\\?\\") && !path[4..].to_ascii_uppercase().starts_with("UNC\\"))
+}
+
+/// Whether a link or symlink target starts at a root, UNC share or drive letter.
+/// Kept cross-platform so models authored on Windows are refused on every host.
+pub fn is_rooted_or_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    matches!(bytes.first(), Some(b'/' | b'\\'))
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Where a link walk starts and the parts it then visits, or `None` when
+/// `path` is outside `boundary` or already names a network path.
+fn walk_start(path: &PyPath, boundary: Option<&PyPath>) -> Option<(PyPath, Vec<String>)> {
+    if let Some(fence) = boundary {
+        return Some((fence.clone(), path.relative_tail(fence)?.to_vec()));
+    }
+    if is_unc(&path.display()) {
+        return None;
+    }
+    let start = if path.drv.is_empty() && path.root.is_empty() {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        PyPath::new(&cwd.to_string_lossy())
+    } else {
+        PyPath::new(&format!("{}{}", path.drv, path.root))
+    };
+    Some((start, path.tail.clone()))
+}
+
+fn walk_links(path: &PyPath, boundary: Option<&PyPath>) -> bool {
+    let Some((mut current, tail)) = walk_start(path, boundary) else {
+        return true;
+    };
+    let mut pending: Vec<String> = tail.into_iter().rev().collect();
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if boundary.is_some_and(|fence| current == *fence) {
+                return true;
+            }
+            current = current.parent();
+            continue;
+        }
+        current = current.join(&part);
+        if let Ok(target) = std::fs::read_link(current.fs()) {
+            let target_text = target.to_string_lossy();
+            let forbidden = match boundary {
+                Some(_) => is_rooted_or_drive(&target_text),
+                None => is_unc(&target_text),
+            };
+            if forbidden || hops >= MAX_LINK_HOPS {
+                return true;
+            }
+            hops += 1;
+            if is_rooted_or_drive(&target_text) {
+                let target_path = PyPath::new(&target_text);
+                current = PyPath::new(&format!("{}{}", target_path.drv, target_path.root));
+                pending.extend(target_path.tail.into_iter().rev());
+            } else {
+                current = current.parent();
+                pending.extend(target_text.split(['/', '\\']).rev().map(str::to_string));
+            }
+        }
+    }
+    false
+}
+
+/// Whether resolving `path` strictly below `boundary` hits a rooted/UNC/drive
+/// symlink target, escapes `boundary`, loops or exceeds `MAX_LINK_HOPS` hops.
+pub fn has_unsafe_link(path: &PyPath, boundary: &PyPath) -> bool {
+    walk_links(path, Some(boundary))
+}
+
+/// Whether resolving `path` hits a UNC symlink target, loops or exceeds
+/// `MAX_LINK_HOPS` hops, without calling `canonicalize` or `metadata`.
+pub fn has_unc_link(path: &PyPath) -> bool {
+    walk_links(path, None)
+}
+
 /// `str(path)` folded the way a `pathlib` set or dict compares it.
 pub fn eq_key(path: &PyPath) -> String {
     path.normcase()
@@ -693,5 +780,73 @@ mod tests {
             Some("cubes")
         );
         assert_eq!(path.relative_to_posix(&PyPath::new("data")), None);
+    }
+
+    #[test]
+    fn rooted_and_drive_qualified_paths_are_detected() {
+        for bad in [
+            r"\\server\share\x.json",
+            "//server/share/x.json",
+            r"\x.json",
+            "/x.json",
+            r"C:\x.json",
+            "c:x.json",
+        ] {
+            assert!(is_rooted_or_drive(bad), "{bad}");
+        }
+        for ok in ["", "cubes/PnL.json", "../outside.json", "a.json"] {
+            assert!(!is_rooted_or_drive(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn has_unsafe_and_unc_link_walk_hops_without_following_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let boundary = PyPath::new(&tmp.path().to_string_lossy());
+        let plain = boundary.join("plain.json");
+        std::fs::write(plain.fs(), "{}").unwrap();
+        assert!(!has_unsafe_link(&plain, &boundary));
+        assert!(has_unsafe_link(&PyPath::new("other/x.json"), &boundary));
+        assert!(!has_unsafe_link(
+            &boundary.join("sub").join("..").join("plain.json"),
+            &boundary
+        ));
+        assert!(has_unsafe_link(
+            &boundary.join("..").join("escape.json"),
+            &boundary
+        ));
+        assert!(has_unc_link(&PyPath::new(r"\\server\share\model")));
+        assert!(has_unc_link(&PyPath::new("//server/share/model")));
+        assert!(has_unc_link(&PyPath::new(r"\\?\UNC\server\share\model")));
+        assert!(!is_unc(r"\\?\C:\local\model"));
+        assert!(!has_unc_link(&plain));
+        assert!(!has_unc_link(&PyPath::new("relative_nonexistent")));
+
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let unc = sub.join("unc.json");
+        let chain = tmp.path().join("chain.json");
+        let loop_a = tmp.path().join("a.json");
+        let loop_b = tmp.path().join("b.json");
+        let abs_dir = tmp.path().join("abs_dir");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(r"\\server\share\x.json", &unc).is_ok()
+            && std::os::unix::fs::symlink("./sub/unc.json", &chain).is_ok()
+            && std::os::unix::fs::symlink("b.json", &loop_a).is_ok()
+            && std::os::unix::fs::symlink("a.json", &loop_b).is_ok()
+            && std::os::unix::fs::symlink(&sub, &abs_dir).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(r"\\server\share\x.json", &unc).is_ok()
+            && std::os::windows::fs::symlink_file(r".\sub\unc.json", &chain).is_ok()
+            && std::os::windows::fs::symlink_file("b.json", &loop_a).is_ok()
+            && std::os::windows::fs::symlink_file("a.json", &loop_b).is_ok()
+            && std::os::windows::fs::symlink_dir(&sub, &abs_dir).is_ok();
+        assert!(made);
+        assert!(has_unsafe_link(&boundary.join("sub/unc.json"), &boundary));
+        assert!(has_unsafe_link(&boundary.join("chain.json"), &boundary));
+        assert!(has_unsafe_link(&boundary.join("a.json"), &boundary));
+        assert!(has_unc_link(&boundary.join("chain.json")));
+        assert!(!has_unc_link(&boundary.join("abs_dir")));
+        assert!(has_unc_link(&boundary.join("abs_dir/unc.json")));
     }
 }
