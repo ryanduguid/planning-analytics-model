@@ -349,27 +349,27 @@ pub fn is_rooted_or_drive(path: &str) -> bool {
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
+/// Where a link walk starts and the parts it then visits, or `None` when
+/// `path` is outside `boundary` or already names a network path.
+fn walk_start(path: &PyPath, boundary: Option<&PyPath>) -> Option<(PyPath, Vec<String>)> {
+    if let Some(fence) = boundary {
+        return Some((fence.clone(), path.relative_tail(fence)?.to_vec()));
+    }
+    if is_unc(&path.display()) {
+        return None;
+    }
+    let start = if path.drv.is_empty() && path.root.is_empty() {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        PyPath::new(&cwd.to_string_lossy())
+    } else {
+        PyPath::new(&format!("{}{}", path.drv, path.root))
+    };
+    Some((start, path.tail.clone()))
+}
+
 fn walk_links(path: &PyPath, boundary: Option<&PyPath>) -> bool {
-    let (mut current, tail) = match boundary {
-        Some(fence) => match path.relative_tail(fence) {
-            Some(parts) => (fence.clone(), parts.to_vec()),
-            None => return true,
-        },
-        None => {
-            let text = path.display();
-            if is_unc(&text) {
-                return true;
-            }
-            if path.drv.is_empty() && path.root.is_empty() {
-                let cwd = std::env::current_dir().unwrap_or_default();
-                (PyPath::new(&cwd.to_string_lossy()), path.tail.clone())
-            } else {
-                (
-                    PyPath::new(&format!("{}{}", path.drv, path.root)),
-                    path.tail.clone(),
-                )
-            }
-        }
+    let Some((mut current, tail)) = walk_start(path, boundary) else {
+        return true;
     };
     let mut pending: Vec<String> = tail.into_iter().rev().collect();
     let mut hops = 0usize;
