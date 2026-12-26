@@ -885,6 +885,112 @@ fn a_csv_that_resolves_outside_the_data_directory_is_refused() {
     let (code, _, err) = run(&["calculate", &model(), "--data", &s(&data), "--cell", CELL]);
     assert_eq!(code, 1);
     assert!(err.contains("resolves outside the data directory"));
+
+    std::fs::remove_file(&link).unwrap();
+    #[cfg(unix)]
+    let rel_made = std::os::unix::fs::symlink("../outside.csv", &link).is_ok();
+    #[cfg(windows)]
+    let rel_made = std::os::windows::fs::symlink_file(r"..\outside.csv", &link).is_ok();
+    assert!(rel_made);
+    let (code, _, err) = run(&["calculate", &model(), "--data", &s(&data), "--cell", CELL]);
+    assert_eq!(code, 1);
+    assert!(err.contains("resolves outside the data directory"));
+}
+
+#[test]
+fn calculate_escapes_control_characters_in_stdout() {
+    let tmp = tempdir();
+    let root = build_report_model(
+        &tmp.path().join("model"),
+        &[
+            ("Year", &["FY2026-27", r"FY\u001b27"]),
+            ("Version", &[r"Budget\u009b", "Actual"]),
+        ],
+    );
+    let data = write_report_data(&tmp.path().join("data"), "Year,Version,Value");
+    let cell = "PnL:FY\u{001b}27,Budget\u{009b}";
+    let (code, out, err) = run(&["calculate", &root, "--data", &data, "--cell", cell]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "PnL:FY\\x1b27,Budget\\x9b = 0\n");
+
+    let (code, out, err) = run(&[
+        "calculate",
+        &root,
+        "--data",
+        &data,
+        "--cell",
+        "PnL:FY2026-27,Actual",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "PnL:FY2026-27,Actual = 0\n");
+}
+
+#[test]
+fn validate_and_csv_report_escape_control_characters() {
+    let tmp = tempdir();
+    let (root, data) = report_tree(tmp.path(), r"FY\u001b27", r"Budget\u009b");
+    let (code, out, err) = run(&[
+        "report",
+        &root,
+        "--data",
+        &data,
+        "--year",
+        "FY\u{001b}27",
+        "--version",
+        "Budget\u{009b}",
+        "--format",
+        "csv",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let record = &csv_records(&out)[1];
+    assert_eq!(
+        (record[1].as_str(), record[2].as_str()),
+        (r"FY\x1b27", r"Budget\x9b")
+    );
+
+    let bad_root = tmp.path().join("bad_validate");
+    build_report_model(&bad_root, &[("A", &["Dup"]), ("B", &["Dup"])]);
+    std::fs::write(
+        bad_root.join("cubes").join("PnL.rules"),
+        "SKIPCHECK;\n['Dup'] = N: 1;\nFEEDERS;\n['Dup'] => DB('Ghost\u{001b}', 'Dup');\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bad_root.join("cubes").join("PnL.json"),
+        r#"{"Name": "PnL", "Dimensions@Code.links": ["../dimensions/A.json", "../dimensions/B.json"], "Rules@Code.link": "PnL.rules"}"#,
+    )
+    .unwrap();
+    let (code, out, _) = run(&["validate", &s(&bad_root)]);
+    assert_eq!(code, 2);
+    assert!(out.contains(r"Ghost\x1b"), "{out}");
+    assert!(!out.contains('\u{001b}'), "{out}");
+}
+
+#[test]
+fn unc_directory_argument_is_refused_before_is_dir() {
+    let (code, _, err) = run(&["validate", r"\\server\share\model"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("network path"), "{err}");
+}
+
+#[test]
+fn validate_manifest_flags_unlisted_unc_symlink_without_following_it() {
+    let tmp = tempdir();
+    let root = build_model(&tmp.path().join("model"), "", &[]);
+    let link = Path::new(&root).join("evil.json");
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(r"\\server\share\evil.json", &link).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(r"\\server\share\evil.json", &link).is_ok();
+    if !made {
+        return;
+    }
+    let (code, out, _) = run(&["validate", &root]);
+    assert_eq!(code, 2);
+    assert!(
+        out.contains("MAN001") && out.contains("outside the model root"),
+        "{out}"
+    );
 }
 
 #[test]

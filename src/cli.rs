@@ -32,7 +32,7 @@ use crate::evaluate::{self, CellStore, Evidence, Explanation, Item};
 use crate::model::{Cube, Model, load_model};
 use crate::py;
 use crate::pyjson::{self, Out};
-use crate::pypath::PyPath;
+use crate::pypath::{self, PyPath};
 use crate::report;
 use crate::terminal::Terminal;
 use crate::validate::{ERROR, Finding, validate_model};
@@ -71,6 +71,12 @@ pub fn element_or_error(model: &Model, dimension: &str, name: &str, code: i32) -
 
 pub(crate) fn directory(argument: &str, what: &str) -> Result<PyPath> {
     let path = PyPath::new(argument);
+    if pypath::has_unc_link(&path) {
+        return Err(Error::cli(
+            EXIT_USAGE,
+            format!("{path}: this {what} directory resolves to a network path"),
+        ));
+    }
     if !path.is_dir() {
         return Err(Error::cli(
             EXIT_USAGE,
@@ -125,10 +131,10 @@ pub(crate) fn cube<'a>(model: &'a Model, name: &str) -> Result<&'a Cube> {
 }
 
 fn format_finding(finding: &Finding) -> String {
-    format!(
+    py::escape_controls(&format!(
         "{} {} {}: {}",
         finding.severity, finding.code, finding.location, finding.message
-    )
+    ))
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -271,8 +277,14 @@ fn calculate_command(args: &Namespace, streams: &mut Streams) -> Result<i32> {
     let mut body: Result<()> = Ok(());
     evaluate::consolidate_each(&model, &store, &cells, |i, value| {
         let (cube, coordinate) = &cells[i];
-        let printed = plain(&value)
-            .and_then(|text| streams.print(&format!("{cube}:{} = {text}", coordinate.join(","))));
+        let coords: Vec<String> = coordinate.iter().map(|c| py::escape_controls(c)).collect();
+        let printed = plain(&value).and_then(|text| {
+            streams.print(&format!(
+                "{}:{} = {text}",
+                py::escape_controls(cube),
+                coords.join(",")
+            ))
+        });
         let go_on = printed.is_ok();
         body = printed;
         go_on
@@ -356,11 +368,12 @@ fn report_json(cube: &Cube, selections: &[report::Selection], values: &[Decimal]
 /// Keep spreadsheet formula prefixes literal when CSV labels are opened in Excel.
 fn csv_label(value: &str) -> String {
     let formula = py::lstrip(value).starts_with(['=', '+', '-', '@']);
-    if formula || value.starts_with(['\t', '\r', '\n']) {
+    let label = if formula || value.starts_with(['\t', '\r', '\n']) {
         format!("'{value}")
     } else {
         value.to_string()
-    }
+    };
+    py::escape_csv_controls(&label)
 }
 
 /// One `csv.writer` row with the default dialect's minimal quoting.
@@ -383,7 +396,7 @@ fn report_csv(cube: &Cube, selections: &[report::Selection], values: &[Decimal])
     // Build the whole document before emitting it, as the JSON report does.
     let mut out = String::new();
     let mut header = vec!["cube".to_string()];
-    header.extend(cube.dimensions.iter().cloned());
+    header.extend(cube.dimensions.iter().map(|d| py::escape_csv_controls(d)));
     header.extend(["value".to_string(), "effect".to_string()]);
     csv_row(&header, &mut out);
     for row in report::document(selections, values) {

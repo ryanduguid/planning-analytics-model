@@ -226,26 +226,26 @@ pub fn lines(cube: &Cube, selections: &[Selection], values: &[Decimal]) -> Resul
         amounts.push(money(&signed)?);
     }
     let first = &selections[0];
-    let labels: Vec<&str> = selections
+    let labels: Vec<String> = selections
         .iter()
-        .map(|s| lookup(s, "Account").expect("an Account element"))
+        .map(|s| py::escape_controls(lookup(s, "Account").expect("an Account element")))
         .collect();
-    let applied: Vec<&str> = REPORT_SLICE
+    let applied: Vec<String> = REPORT_SLICE
         .iter()
-        .filter_map(|(name, _)| lookup(first, name))
+        .filter_map(|(name, _)| lookup(first, name).map(py::escape_controls))
         .collect();
     let mut printed = vec![format!(
         "Profit and loss for {}, {}",
-        lookup(first, "Year").expect("a Year element"),
-        lookup(first, "Version").expect("a Version element")
+        py::escape_controls(lookup(first, "Year").expect("a Year element")),
+        py::escape_controls(lookup(first, "Version").expect("a Version element"))
     )];
+    let cube_name = py::escape_controls(&cube.name);
     if applied.is_empty() {
         printed.push(format!(
-            "{}, whole cube: it carries none of the usual reporting dimensions",
-            cube.name
+            "{cube_name}, whole cube: it carries none of the usual reporting dimensions"
         ));
     } else {
-        printed.push(format!("{} at {}", cube.name, applied.join(", ")));
+        printed.push(format!("{cube_name} at {}", applied.join(", ")));
     }
     printed.push(String::new());
     let label_width = labels.iter().map(|l| py::char_len(l)).max().unwrap_or(0);
@@ -277,5 +277,47 @@ mod tests {
         assert_eq!(money_of("-0.4"), "0");
         assert_eq!(money_of("999.5"), "1,000");
         assert!(money(&Decimal::parse("1E+30").unwrap()).is_err());
+    }
+
+    #[test]
+    fn lines_escapes_control_characters_in_cube_and_element_names() {
+        let cube = Cube {
+            name: "PnL\u{001b}[31m".into(),
+            dimensions: vec!["Year".into(), "Version".into(), "Account".into()],
+            rules: None,
+            source: crate::pypath::PyPath::new("cubes/PnL.json"),
+            rules_source: None,
+        };
+        let selections: Vec<Selection> = vec![vec![
+            ("Year".into(), "FY\u{001b}27".into()),
+            ("Version".into(), "Budget\u{009b}".into()),
+            ("Account".into(), "Rev\u{001b}\u{007f}".into()),
+        ]];
+        let values = vec![Decimal::parse("10").unwrap()];
+        let out = lines(&cube, &selections, &values).unwrap();
+        assert_eq!(out[0], r"Profit and loss for FY\x1b27, Budget\x9b");
+        assert_eq!(
+            out[1],
+            r"PnL\x1b[31m, whole cube: it carries none of the usual reporting dimensions"
+        );
+        assert_eq!(out[3], r"Rev\x1b\x7f  10");
+
+        let plain_cube = Cube {
+            name: "PnL".into(),
+            dimensions: vec!["Year".into(), "Version".into(), "Account".into()],
+            rules: None,
+            source: crate::pypath::PyPath::new("cubes/PnL.json"),
+            rules_source: None,
+        };
+        let with_slice: Vec<Selection> = vec![vec![
+            ("Year".into(), "FY2026-27".into()),
+            ("Version".into(), "Budget".into()),
+            ("Entity".into(), "Civil\u{001b}Co".into()),
+            ("Account".into(), "Revenue".into()),
+        ]];
+        let out = lines(&plain_cube, &with_slice, &values).unwrap();
+        assert_eq!(out[0], "Profit and loss for FY2026-27, Budget");
+        assert_eq!(out[1], r"PnL at Civil\x1bCo");
+        assert_eq!(out[3], "Revenue  10");
     }
 }

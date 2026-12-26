@@ -42,6 +42,11 @@ pub fn load_csv(
     model: &Model,
     mut emit: impl FnMut(Vec<String>, Decimal),
 ) -> Result<usize> {
+    if pypath::has_unc_link(path) {
+        return Err(Error::model(format!(
+            "{path}: this file resolves to a network path"
+        )));
+    }
     if !path.is_file() {
         return Err(Error::model(format!("{path}: file not found")));
     }
@@ -189,7 +194,19 @@ fn csv_files(directory: &PyPath) -> Result<Vec<PyPath>> {
         let entry = entry.map_err(unreadable)?;
         let raw = entry.file_name();
         let suffix = py::casefold(PyPath::new(&raw.to_string_lossy()).suffix());
-        if suffix != ".csv" || !std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+        if suffix != ".csv" {
+            continue;
+        }
+        if std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            let path = directory.join(&pypath::fs_text(&raw)?);
+            if pypath::has_unsafe_link(&path, directory) {
+                return Err(Error::cli(
+                    EXIT_USAGE,
+                    format!("{path}: this file resolves outside the data directory"),
+                ));
+            }
+        }
+        if !std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
             continue;
         }
         files.push(directory.join(&pypath::fs_text(&raw)?));
@@ -200,8 +217,13 @@ fn csv_files(directory: &PyPath) -> Result<Vec<PyPath>> {
 
 /// Load every CSV in a directory into one store, one file per cube.
 pub fn load_data(model: &Model, directory: &PyPath) -> Result<CellStore> {
+    if pypath::has_unc_link(directory) {
+        return Err(Error::cli(
+            EXIT_USAGE,
+            format!("{directory}: this directory resolves to a network path"),
+        ));
+    }
     let mut store = CellStore::new();
-    let boundary = directory.resolve()?;
     let files = csv_files(directory)?;
     if files.is_empty() {
         return Err(Error::cli(
@@ -215,12 +237,6 @@ pub fn load_data(model: &Model, directory: &PyPath) -> Result<CellStore> {
     // second, so both are refused.
     let mut feeding: Vec<(String, Vec<PyPath>)> = Vec::new();
     for path in files {
-        if !path.resolve()?.is_relative_to(&boundary) {
-            return Err(Error::cli(
-                EXIT_USAGE,
-                format!("{path}: this file resolves outside the data directory"),
-            ));
-        }
         let cube = cube_for_file(model, &path)?.name.clone();
         match feeding.iter_mut().find(|(c, _)| *c == cube) {
             Some((_, paths)) => paths.push(path),
@@ -289,5 +305,59 @@ mod tests {
             matches!(&error, Error::Uncaught(u) if u.name == "_csv.Error" && u.message == "bad"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn csv_files_and_load_data_refuse_chained_and_unc_links_before_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let sub = data.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let unc = sub.join("unc.csv");
+        let chain = data.join("drivers.csv");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(r"\\server\share\drivers.csv", &unc).is_ok()
+            && std::os::unix::fs::symlink("sub/unc.csv", &chain).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(r"\\server\share\drivers.csv", &unc).is_ok()
+            && std::os::windows::fs::symlink_file(r"sub\unc.csv", &chain).is_ok();
+        if !made {
+            return;
+        }
+        let dir = PyPath::new(&data.to_string_lossy());
+        let err = csv_files(&dir).unwrap_err();
+        assert!(
+            err.message()
+                .contains("resolves outside the data directory"),
+            "{err:?}"
+        );
+
+        let model_dir = tmp.path().join("model");
+        std::fs::create_dir(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("tm1project.json"),
+            r#"{"Name": "m", "Objects": {}}"#,
+        )
+        .unwrap();
+        let model = crate::model::load_model(&PyPath::new(&model_dir.to_string_lossy())).unwrap();
+        let err = load_data(&model, &PyPath::new(r"\\server\share\data")).unwrap_err();
+        assert!(err.message().contains("network path"), "{err:?}");
+
+        let cube = Cube {
+            name: "PnL".into(),
+            dimensions: vec!["Year".into()],
+            rules: None,
+            source: PyPath::new("cubes/PnL.json"),
+            rules_source: None,
+        };
+        let err = load_csv(
+            &PyPath::new(&chain.to_string_lossy()),
+            &cube,
+            &model,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.message().contains("network path"), "{err:?}");
     }
 }

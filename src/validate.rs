@@ -545,6 +545,15 @@ fn validate_manifest(model: &Model) -> Result<Vec<Finding>> {
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut findings = Vec::new();
     for (_, path) in paths {
+        if pypath::has_unsafe_link(&path, &model.root) {
+            findings.push(finding(
+                ERROR,
+                "MAN001",
+                "this link resolves outside the model root".into(),
+                &path.display(),
+            ));
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
