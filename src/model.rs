@@ -909,7 +909,13 @@ mod tests {
                 .contains("resolves outside the model root"),
             "{other_err:?}"
         );
+    }
 
+    #[test]
+    fn resolve_link_refuses_a_symlink_to_a_network_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PyPath::new(&dir.path().to_string_lossy());
+        let base = root.join("tm1project.json");
         let link_path = dir.path().join("unc.json");
         let sym_root = dir.path().join("sym_root");
         let real_root = dir.path().join("real_root");
@@ -923,22 +929,21 @@ mod tests {
         let made = std::os::windows::fs::symlink_file(r"\\server\share\x.json", &link_path).is_ok()
             && std::os::windows::fs::symlink_dir(&real_root, &sym_root).is_ok()
             && std::os::windows::fs::symlink_file(r"\\server\share\x.json", &real_unc).is_ok();
-        if made {
-            let err = resolve_link(&base, &Json::Str("unc.json".into()), &root).unwrap_err();
-            assert!(
-                err.message().contains("resolves outside the model root"),
-                "{err:?}"
-            );
-            // A resolved file base paired with an unresolved symlinked root must
-            // still be fenced against the canonical boundary.
-            let resolved_base = PyPath::new(&real_root.join("tm1project.json").to_string_lossy());
-            let sym_root_pp = PyPath::new(&sym_root.to_string_lossy());
-            let err = resolve_link(&resolved_base, &Json::Str("unc.json".into()), &sym_root_pp)
-                .unwrap_err();
-            assert!(
-                err.message().contains("resolves outside the model root"),
-                "{err:?}"
-            );
-        }
+        assert!(made);
+        let err = resolve_link(&base, &Json::Str("unc.json".into()), &root).unwrap_err();
+        assert!(
+            err.message().contains("resolves outside the model root"),
+            "{err:?}"
+        );
+        // A resolved file base paired with an unresolved symlinked root must
+        // still be fenced against the canonical boundary.
+        let resolved_base = PyPath::new(&real_root.join("tm1project.json").to_string_lossy());
+        let sym_root_pp = PyPath::new(&sym_root.to_string_lossy());
+        let err =
+            resolve_link(&resolved_base, &Json::Str("unc.json".into()), &sym_root_pp).unwrap_err();
+        assert!(
+            err.message().contains("resolves outside the model root"),
+            "{err:?}"
+        );
     }
 }

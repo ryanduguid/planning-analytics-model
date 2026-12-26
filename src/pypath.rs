@@ -338,7 +338,7 @@ const MAX_LINK_HOPS: usize = 40;
 fn is_unc(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() >= 2 && matches!(bytes[..2], [b'\\', b'\\'] | [b'/', b'/']))
-        && !(path.starts_with(r"\\?\") && !path[4..].to_ascii_uppercase().starts_with(r"UNC\"))
+        && !(path.starts_with("\\\\?\\") && !path[4..].to_ascii_uppercase().starts_with("UNC\\"))
 }
 
 /// Whether a link or symlink target starts at a root, UNC share or drive letter.
@@ -841,13 +841,12 @@ mod tests {
             && std::os::windows::fs::symlink_file("b.json", &loop_a).is_ok()
             && std::os::windows::fs::symlink_file("a.json", &loop_b).is_ok()
             && std::os::windows::fs::symlink_dir(&sub, &abs_dir).is_ok();
-        if made {
-            assert!(has_unsafe_link(&boundary.join("sub/unc.json"), &boundary));
-            assert!(has_unsafe_link(&boundary.join("chain.json"), &boundary));
-            assert!(has_unsafe_link(&boundary.join("a.json"), &boundary));
-            assert!(has_unc_link(&boundary.join("chain.json")));
-            assert!(!has_unc_link(&boundary.join("abs_dir")));
-            assert!(has_unc_link(&boundary.join("abs_dir/unc.json")));
-        }
+        assert!(made);
+        assert!(has_unsafe_link(&boundary.join("sub/unc.json"), &boundary));
+        assert!(has_unsafe_link(&boundary.join("chain.json"), &boundary));
+        assert!(has_unsafe_link(&boundary.join("a.json"), &boundary));
+        assert!(has_unc_link(&boundary.join("chain.json")));
+        assert!(!has_unc_link(&boundary.join("abs_dir")));
+        assert!(has_unc_link(&boundary.join("abs_dir/unc.json")));
     }
 }

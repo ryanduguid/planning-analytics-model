@@ -308,6 +308,19 @@ mod tests {
     }
 
     #[test]
+    fn csv_files_keeps_a_link_inside_the_data_directory() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("real.csv"), "Year,Value\n").unwrap();
+        let link = data.path().join("link.csv");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real.csv", &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("real.csv", &link).unwrap();
+        let files = csv_files(&PyPath::new(&data.path().to_string_lossy())).unwrap();
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
     fn csv_files_and_load_data_refuse_chained_and_unc_links_before_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
@@ -322,9 +335,7 @@ mod tests {
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(r"\\server\share\drivers.csv", &unc).is_ok()
             && std::os::windows::fs::symlink_file(r"sub\unc.csv", &chain).is_ok();
-        if !made {
-            return;
-        }
+        assert!(made);
         let dir = PyPath::new(&data.to_string_lossy());
         let err = csv_files(&dir).unwrap_err();
         assert!(
@@ -351,13 +362,8 @@ mod tests {
             source: PyPath::new("cubes/PnL.json"),
             rules_source: None,
         };
-        let err = load_csv(
-            &PyPath::new(&chain.to_string_lossy()),
-            &cube,
-            &model,
-            |_, _| {},
-        )
-        .unwrap_err();
+        let chain = PyPath::new(&chain.to_string_lossy());
+        let err = load_csv(&chain, &cube, &model, |_, _| {}).unwrap_err();
         assert!(err.message().contains("network path"), "{err:?}");
     }
 }
